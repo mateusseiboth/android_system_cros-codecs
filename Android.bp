@@ -86,7 +86,7 @@ rust_test {
         "libserde_json",
     ],
     data: [
-        ":test_data",
+        ":cros_codecs_test_data",
     ],
     data_bins: ["ccdec"],
     // TODO(b/394365384): Group shared dependencies with rust_defaults
@@ -141,7 +141,7 @@ rust_test {
 }
 
 filegroup {
-    name: "test_data",
+    name: "cros_codecs_test_data",
     srcs: [
         "src/codec/av1/test_data/*",
         "src/codec/h264/test_data/*",
