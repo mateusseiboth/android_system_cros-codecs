@@ -502,11 +502,11 @@ impl<V: VideoFrame> StatelessAV1DecoderBackend for VaapiBackend<V> {
         timestamp: u64,
         alloc_cb: &mut dyn FnMut() -> Option<V>,
     ) -> NewPictureResult<Self::Picture> {
-        Ok(VaapiPicture::new(
+        VaapiPicture::new(
             timestamp,
             Rc::clone(&self.context),
             alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        ))
+        )
     }
 
     fn begin_picture(

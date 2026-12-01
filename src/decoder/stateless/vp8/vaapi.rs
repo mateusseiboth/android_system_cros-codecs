@@ -222,11 +222,11 @@ impl<V: VideoFrame> StatelessVp8DecoderBackend for VaapiBackend<V> {
             <<Self as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> NewPictureResult<Self::Picture> {
-        Ok(VaapiPicture::new(
+        VaapiPicture::new(
             timestamp,
             Rc::clone(&self.context),
             alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        ))
+        )
     }
 
     fn submit_picture(

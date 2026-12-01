@@ -14,6 +14,7 @@ use libva::{
     SurfaceMemoryDescriptor, VaError,
 };
 
+use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
 use crate::decoder::stateless::StatelessDecoderBackend;
@@ -203,8 +204,10 @@ impl<V: VideoFrame> VaapiBackend<V> {
     pub(crate) fn new(display: Rc<libva::Display>, supports_context_reuse: bool) -> Self {
         let init_stream_info = StreamInfo {
             format: DecodedFormat::NV12,
-            coded_resolution: Resolution::from((16, 16)),
-            display_resolution: Resolution::from((16, 16)),
+            // Only until the first sequence. Drivers refuse a context below their minimum size:
+            // Mesa's radeonsi takes 64x64 and up for H.264 and HEVC.
+            coded_resolution: Resolution::from((320, 240)),
+            display_resolution: Resolution::from((320, 240)),
             min_num_frames: 1,
         };
         let config = display
@@ -296,16 +299,17 @@ pub struct VaapiPicture<V: VideoFrame> {
 }
 
 impl<V: VideoFrame> VaapiPicture<V> {
-    pub fn new(timestamp: u64, context: Rc<Context>, backing_frame: V) -> Self {
+    // A driver may refuse the frame's layout: an error of this stream, not a reason to panic.
+    pub fn new(timestamp: u64, context: Rc<Context>, backing_frame: V) -> NewPictureResult<Self> {
         let display = context.display();
         let surface = backing_frame
             .to_native_handle(display)
-            .expect("Failed to export video frame to vaapi picture!")
+            .map_err(|e| anyhow!("Failed to export video frame to vaapi picture: {e}"))?
             .into();
-        Self {
+        Ok(Self {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),
-        }
+        })
     }
 
     pub fn surface(&self) -> &Surface<V::MemDescriptor> {
