@@ -1707,8 +1707,9 @@ pub struct SliceHeader {
     /// The slice segment data that follow the slice segment header consists of
     /// num_entry_point_offsets + 1 subsets, with subset index values ranging
     /// from 0 to num_entry_point_offsets, inclusive. See the specification for
-    /// more details.
-    pub entry_point_offset_minus1: [u32; 32],
+    /// more details. Holds num_entry_point_offsets elements: with WPP there is
+    /// one per CTB row after the first, more than any fixed array would hold.
+    pub entry_point_offset_minus1: Vec<u32>,
     /// Same as NumPicTotalCurr in the specification.
     pub num_pic_total_curr: u32,
     // Size of slice_header() in bits.
@@ -1803,8 +1804,10 @@ impl<'a> Slice<'a> {
             let dependent_slice_segment_flag = self.header.dependent_slice_segment_flag;
             let segment_address = self.header.segment_address;
 
+            let num_entry_point_offsets = self.header.num_entry_point_offsets;
             let offset_len_minus1 = self.header.offset_len_minus1;
-            let entry_point_offset_minus1 = self.header.entry_point_offset_minus1;
+            let entry_point_offset_minus1 =
+                std::mem::take(&mut self.header.entry_point_offset_minus1);
             let num_pic_total_curr = self.header.num_pic_total_curr;
             let header_bit_size = self.header.header_bit_size;
             let n_emulation_prevention_bytes = self.header.n_emulation_prevention_bytes;
@@ -1818,6 +1821,7 @@ impl<'a> Slice<'a> {
             self.header.pic_parameter_set_id = pic_parameter_set_id;
             self.header.dependent_slice_segment_flag = dependent_slice_segment_flag;
             self.header.segment_address = segment_address;
+            self.header.num_entry_point_offsets = num_entry_point_offsets;
             self.header.offset_len_minus1 = offset_len_minus1;
             self.header.entry_point_offset_minus1 = entry_point_offset_minus1;
             self.header.num_pic_total_curr = num_pic_total_curr;
@@ -3466,8 +3470,14 @@ impl Parser {
 
         // A mix of the rbsp data and the algorithm in 6.5.1
         if pps.tiles_enabled_flag {
-            pps.num_tile_columns_minus1 = r.read_ue_max(sps.pic_width_in_ctbs_y - 1)?;
-            pps.num_tile_rows_minus1 = r.read_ue_max(sps.pic_height_in_ctbs_y - 1)?;
+            // The tile sizes live in fixed arrays: more tiles than they hold is an
+            // error, not a panic.
+            let max_columns = pps.column_width_minus1.len() as u32;
+            let max_rows = pps.row_height_minus1.len() as u32;
+            pps.num_tile_columns_minus1 =
+                r.read_ue_max((sps.pic_width_in_ctbs_y - 1).min(max_columns - 1))?;
+            pps.num_tile_rows_minus1 =
+                r.read_ue_max((sps.pic_height_in_ctbs_y - 1).min(max_rows - 1))?;
             pps.uniform_spacing_flag = r.read_bit()?;
             if !pps.uniform_spacing_flag {
                 pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)] =
@@ -3475,7 +3485,9 @@ impl Parser {
 
                 for i in 0..usize::from(pps.num_tile_columns_minus1) {
                     pps.column_width_minus1[i] = r.read_ue_max(
-                        pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)] - 1,
+                        pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)]
+                            .checked_sub(1)
+                            .ok_or("More tiles than CTBs")?,
                     )?;
                     pps.column_width_minus1[usize::from(pps.num_tile_columns_minus1)] -=
                         pps.column_width_minus1[i] + 1;
@@ -3486,7 +3498,9 @@ impl Parser {
 
                 for i in 0..usize::from(pps.num_tile_rows_minus1) {
                     pps.row_height_minus1[i] = r.read_ue_max(
-                        pps.row_height_minus1[usize::from(pps.num_tile_rows_minus1)] - 1,
+                        pps.row_height_minus1[usize::from(pps.num_tile_rows_minus1)]
+                            .checked_sub(1)
+                            .ok_or("More tiles than CTBs")?,
                     )?;
                     pps.row_height_minus1[usize::from(pps.num_tile_rows_minus1)] -=
                         pps.row_height_minus1[i] + 1;
@@ -4070,10 +4084,14 @@ impl Parser {
         }
 
         if pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag {
+            // The limits of num_entry_point_offsets in 7.4.7.1. The tile product is taken in u32,
+            // where it cannot overflow.
             let max = if !pps.tiles_enabled_flag && pps.entropy_coding_sync_enabled_flag {
                 sps.pic_height_in_ctbs_y - 1
             } else if pps.tiles_enabled_flag && !pps.entropy_coding_sync_enabled_flag {
-                u32::from((pps.num_tile_columns_minus1 + 1) * (pps.num_tile_rows_minus1 + 1) - 1)
+                (u32::from(pps.num_tile_columns_minus1) + 1)
+                    * (u32::from(pps.num_tile_rows_minus1) + 1)
+                    - 1
             } else {
                 (u32::from(pps.num_tile_columns_minus1) + 1) * sps.pic_height_in_ctbs_y - 1
             };
@@ -4081,9 +4099,11 @@ impl Parser {
             hdr.num_entry_point_offsets = r.read_ue_max(max)?;
             if hdr.num_entry_point_offsets > 0 {
                 hdr.offset_len_minus1 = r.read_ue_max(31)?;
-                for i in 0..hdr.num_entry_point_offsets as usize {
-                    let num_bits = usize::from(hdr.offset_len_minus1 + 1);
-                    hdr.entry_point_offset_minus1[i] = r.read_bits(num_bits)?;
+                let num_bits = usize::from(hdr.offset_len_minus1 + 1);
+                // Pushed as read: a count the slice is too short to hold ends in an
+                // error from read_bits, not in a large allocation.
+                for _ in 0..hdr.num_entry_point_offsets {
+                    hdr.entry_point_offset_minus1.push(r.read_bits(num_bits)?);
                 }
             }
         }
