@@ -134,7 +134,7 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
             | DecodedFormat::I212
             | DecodedFormat::I410
             | DecodedFormat::I412 => 3,
-            DecodedFormat::NV12 | DecodedFormat::MM21 => 2,
+            DecodedFormat::NV12 | DecodedFormat::MM21 | DecodedFormat::P010 => 2,
         }
     }
 
@@ -152,7 +152,8 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
                     | DecodedFormat::I012
                     | DecodedFormat::I210
                     | DecodedFormat::I212
-                    | DecodedFormat::MM21 => {
+                    | DecodedFormat::MM21
+                    | DecodedFormat::P010 => {
                         if plane_idx == 0 {
                             1
                         } else {
@@ -177,7 +178,8 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
                     | DecodedFormat::NV12
                     | DecodedFormat::I010
                     | DecodedFormat::I012
-                    | DecodedFormat::MM21 => {
+                    | DecodedFormat::MM21
+                    | DecodedFormat::P010 => {
                         if plane_idx == 0 {
                             1
                         } else {
@@ -215,6 +217,14 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
                             1
                         } else {
                             2
+                        }
+                    }
+                    // 16 bits for each luma sample, and a Cb and a Cr of 16 bits for each chroma one.
+                    DecodedFormat::P010 => {
+                        if plane_idx == 0 {
+                            2
+                        } else {
+                            4
                         }
                     }
                 })

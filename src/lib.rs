@@ -221,6 +221,9 @@ pub enum DecodedFormat {
     /// One Y and one interleaved UV plane, 4:2:0 sampling, 8 bits per sample.
     /// In a tiled format.
     MM21,
+    /// One Y and one interleaved UV plane, 4:2:0 sampling, 16 bits per sample, LE. The 10 MSBs
+    /// are used (DRM_FORMAT_P010, VA_FOURCC_P010).
+    P010,
 }
 
 impl FromStr for DecodedFormat {
@@ -239,8 +242,9 @@ impl FromStr for DecodedFormat {
             "i410" | "I410" => Ok(DecodedFormat::I410),
             "i412" | "I412" => Ok(DecodedFormat::I412),
             "mm21" | "MM21" => Ok(DecodedFormat::MM21),
+            "p010" | "P010" => Ok(DecodedFormat::P010),
             _ => Err("unrecognized output format. \
-                Valid values: i420, nv12, i422, i444, i010, i012, i210, i212, i410, i412, mm21"),
+                Valid values: i420, nv12, i422, i444, i010, i012, i210, i212, i410, i412, mm21, p010"),
         }
     }
 }
@@ -251,6 +255,7 @@ impl From<Fourcc> for DecodedFormat {
             "I420" => DecodedFormat::I420,
             "NV12" | "NM12" => DecodedFormat::NV12,
             "MM21" => DecodedFormat::MM21,
+            "P010" => DecodedFormat::P010,
             _ => todo!("Fourcc {} not yet supported", fourcc),
         }
     }
@@ -262,6 +267,7 @@ impl From<DecodedFormat> for Fourcc {
             DecodedFormat::I420 => Fourcc::from(b"I420"),
             DecodedFormat::NV12 => Fourcc::from(b"NV12"),
             DecodedFormat::MM21 => Fourcc::from(b"MM21"),
+            DecodedFormat::P010 => Fourcc::from(b"P010"),
             _ => todo!(),
         }
     }
@@ -402,7 +408,7 @@ pub fn decoded_frame_size(format: DecodedFormat, width: usize, height: usize) ->
             u_size + uv_size
         }
         DecodedFormat::I444 => (width * height) * 3,
-        DecodedFormat::I010 | DecodedFormat::I012 => {
+        DecodedFormat::I010 | DecodedFormat::I012 | DecodedFormat::P010 => {
             decoded_frame_size(DecodedFormat::I420, width, height) * 2
         }
         DecodedFormat::I210 | DecodedFormat::I212 => {
