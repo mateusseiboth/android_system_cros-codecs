@@ -34,16 +34,10 @@ const DIV_LUT_PREC_BITS: u32 = 14;
 ///
 /// The input x will always be an integer, and will always be greater than or equal to 1.
 /// This function extracts the location of the most significant bit in x.
-pub fn floor_log2(mut x: u32) -> u32 {
-    assert!(x > 0);
-    let mut s = 0;
-
-    while x != 0 {
-        x >>= 1;
-        s += 1;
-    }
-
-    s - 1
+///
+/// Callers must reject 0 before calling: the spec never passes it, and a stream can.
+pub fn floor_log2(x: u32) -> u32 {
+    x.checked_ilog2().unwrap_or(0)
 }
 
 /// Implements 5.9.3. Get relative distance function
@@ -136,8 +130,9 @@ pub fn clip3(x: i32, y: i32, z: i32) -> i32 {
     }
 }
 
-/// 5.9.29
-pub fn inverse_recenter(r: i32, v: i32) -> i32 {
+/// 5.9.29. The spec computes this in plain integers; i64 keeps a reference
+/// outside of the expected range from overflowing.
+pub fn inverse_recenter(r: i64, v: i64) -> i64 {
     if v > 2 * r {
         v
     } else if v & 1 != 0 {
@@ -149,23 +144,30 @@ pub fn inverse_recenter(r: i32, v: i32) -> i32 {
 
 /// Implements Round2. See 4.7: mathematical functions.
 pub fn round2(x: u32, n: u32) -> u32 {
-    (x + 2u32.pow(n - 1)) / 2u32.pow(n)
+    ((u64::from(x) + ((1u64 << n) >> 1)) >> n) as u32
+}
+
+/// Implements Round2Signed in 64 bits. See 4.7: mathematical functions.
+pub fn round2signed_i64(x: i64, n: u32) -> i64 {
+    let half = (1i64 << n) >> 1;
+    if x >= 0 {
+        x.saturating_add(half) >> n
+    } else {
+        -(x.saturating_neg().saturating_add(half) >> n)
+    }
 }
 
 /// Implements Round2Signed. See 4.7: mathematical functions.
 pub fn round2signed(x: i32, n: u32) -> Result<i32, String> {
-    if x >= 0 {
-        i32::try_from(round2(x as u32, n)).map_err(|e| e.to_string())
-    } else {
-        let x = x as i64;
-        let val = i32::try_from(round2(-x as u32, n)).map_err(|e| e.to_string())?;
-        Ok(-val)
-    }
+    i32::try_from(round2signed_i64(i64::from(x), n)).map_err(|e| e.to_string())
 }
 
 /// Implements 7.11.3.7. Resolve divisor process
 pub fn resolve_divisor(d: i32) -> Result<(u32, i32), String> {
-    let abs_d = u32::try_from(d.abs()).unwrap(); // abs cannot return a negative
+    if d == 0 {
+        return Err("cannot resolve the divisor of zero".into());
+    }
+    let abs_d = d.unsigned_abs();
     let n = floor_log2(abs_d);
     let e = abs_d - (1 << n);
 

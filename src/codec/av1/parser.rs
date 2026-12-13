@@ -1768,8 +1768,8 @@ impl Parser {
             spatial_id: Default::default(),
         };
 
-        let obu_reserved_1bit = r.0.read_bit()?;
-        assert!(!obu_reserved_1bit); // Must be set to zero as per spec.
+        // obu_reserved_1bit must be zero, and a decoder ignores it otherwise.
+        let _obu_reserved_1bit = r.0.read_bit()?;
 
         if header.extension_flag {
             header.temporal_id = r.0.read_bits::<u32>(3)?;
@@ -1823,11 +1823,13 @@ impl Parser {
         // open_bitstream_unit() follows.
         let header = Self::parse_obu_header(&mut reader)?;
         if matches!(self.stream_format, StreamFormat::LowOverhead) {
-            assert!(header.has_size_field);
+            if !header.has_size_field {
+                return Err("OBU without obu_size in a low-overhead stream".into());
+            }
         }
 
         let obu_size: usize = if header.has_size_field {
-            reader.read_leb128()? as usize
+            usize::try_from(reader.read_leb128()?).map_err(|e| e.to_string())?
         } else {
             /* trap any bugs when computing the final length */
             obu_length
@@ -1843,17 +1845,26 @@ impl Parser {
             annexb_state.temporal_unit_consumed += consumed;
             annexb_state.frame_unit_consumed += consumed;
 
-            annexb_state.temporal_unit_consumed += u32::try_from(obu_size).unwrap();
-            annexb_state.frame_unit_consumed += u32::try_from(obu_size).unwrap();
+            let obu_size = u32::try_from(obu_size).map_err(|e| e.to_string())?;
+            annexb_state.temporal_unit_consumed =
+                annexb_state.temporal_unit_consumed.saturating_add(obu_size);
+            annexb_state.frame_unit_consumed =
+                annexb_state.frame_unit_consumed.saturating_add(obu_size);
         }
 
-        assert!(reader.0.position() % 8 == 0);
-        let start_offset: usize = (reader.0.position() / 8).try_into().unwrap();
+        if reader.0.position() % 8 != 0 {
+            return Err("OBU header is not byte aligned".into());
+        }
+        let start_offset: usize = (reader.0.position() / 8).try_into().map_err(|_| "bad offset")?;
+        let end_offset = start_offset
+            .checked_add(obu_size)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| String::from("obu_size goes past the end of the data"))?;
 
         log::debug!(
             "Identified OBU type {:?}, data size: {}, obu_size: {}",
             header.obu_type,
-            start_offset + obu_size,
+            start_offset.saturating_add(obu_size),
             obu_size
         );
 
@@ -1872,8 +1883,8 @@ impl Parser {
 
         Ok(ObuAction::Process(Obu {
             header,
-            data: Cow::from(&data[start_offset..start_offset + obu_size]),
-            bytes_used: start_offset + obu_size,
+            data: Cow::from(&data[start_offset..end_offset]),
+            bytes_used: end_offset,
         }))
     }
 
@@ -2354,6 +2365,9 @@ impl Parser {
             let mut i = 0;
 
             while start_sb < sb_cols {
+                if i >= MAX_TILE_COLS {
+                    return Err(format!("Invalid tile_cols, more than {}", MAX_TILE_COLS));
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
 
                 let max_width = std::cmp::min(sb_cols - start_sb, max_tile_width_sb);
@@ -2380,6 +2394,9 @@ impl Parser {
             let mut start_sb = 0;
             let mut i = 0;
             while start_sb < sb_rows {
+                if i >= MAX_TILE_ROWS {
+                    return Err(format!("Invalid tile_rows, more than {}", MAX_TILE_ROWS));
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 let max_height = std::cmp::min(sb_rows - start_sb, max_tile_height_sb);
                 ti.height_in_sbs_minus_1[i] = r.read_ns(max_height.try_into().unwrap())?;
@@ -2881,6 +2898,10 @@ impl Parser {
         }
     }
 
+    fn clip_to_i16_range(x: i64) -> i32 {
+        x.clamp(-32768, 32767) as i32
+    }
+
     fn setup_shear(warp_params: &[i32; 6]) -> Result<bool, String> {
         let mut default = true;
         for (i, param) in warp_params.iter().enumerate() {
@@ -2896,22 +2917,28 @@ impl Parser {
             return Ok(true);
         }
 
+        // The spec only defines the divisor for a positive warpParams[2].
+        if warp_params[2] <= 0 {
+            return Ok(false);
+        }
+
         let alpha0 = helpers::clip3(-32768, 32767, warp_params[2] - (1 << WARPEDMODEL_PREC_BITS));
         let beta0 = helpers::clip3(-32768, 32767, warp_params[3]);
 
         let (div_shift, div_factor) = helpers::resolve_divisor(warp_params[2])?;
+        let div_factor = i64::from(div_factor);
 
-        let v = i64::from(warp_params[4] << WARPEDMODEL_PREC_BITS);
-        let v = (v * i64::from(div_factor)) as i32;
-        let gamma0 = helpers::clip3(-32678, 32767, helpers::round2signed(v, div_shift)?);
+        // These products need 64 bits: the spec does not bound them to 32.
+        let v = i64::from(warp_params[4]) << WARPEDMODEL_PREC_BITS;
+        let gamma0 = Self::clip_to_i16_range(helpers::round2signed_i64(
+            v.saturating_mul(div_factor),
+            div_shift,
+        ));
 
-        let w = warp_params[3] * warp_params[4];
-
-        let delta0 = helpers::clip3(
-            -32768,
-            32767,
-            warp_params[5]
-                - helpers::round2signed(w * div_factor, div_shift)?
+        let w = i64::from(warp_params[3]) * i64::from(warp_params[4]);
+        let delta0 = Self::clip_to_i16_range(
+            i64::from(warp_params[5])
+                - helpers::round2signed_i64(w.saturating_mul(div_factor), div_shift)
                 - (1 << WARPEDMODEL_PREC_BITS),
         );
 
@@ -2996,9 +3023,9 @@ impl Parser {
         if fh.primary_ref_frame == PRIMARY_REF_NONE {
             // setup_past_independence()
             #[allow(clippy::needless_range_loop)]
-            for ref_frame in ReferenceFrameType::Last as usize..ReferenceFrameType::AltRef as usize
+            for ref_frame in ReferenceFrameType::Last as usize..=ReferenceFrameType::AltRef as usize
             {
-                for i in 0..5 {
+                for i in 0..6 {
                     prev_gm_params[ref_frame][i] =
                         if i % 3 == 2 { 1 << WARPEDMODEL_PREC_BITS } else { 0 }
                 }
@@ -3155,6 +3182,9 @@ impl Parser {
         }
 
         fg.num_y_points = r.0.read_bits::<u32>(4)? as u8;
+        if fg.num_y_points > 14 {
+            return Err(format!("Invalid num_y_points {}", fg.num_y_points));
+        }
         fg.point_y_value
             .iter_mut()
             .zip(fg.point_y_scaling.iter_mut())
@@ -3192,6 +3222,9 @@ impl Parser {
             }
 
             fg.num_cr_points = r.0.read_bits::<u32>(4)? as u8;
+            if fg.num_cr_points > 10 {
+                return Err(format!("Invalid num_cr_points {}", fg.num_cr_points));
+            }
             for i in 0..fg.num_cr_points as usize {
                 fg.point_cr_value[i] = r.0.read_bits::<u32>(8)? as u8;
                 if i > 0 && fg.point_cr_value[i - 1] >= fg.point_cr_value[i] {
@@ -3588,14 +3621,15 @@ impl Parser {
                     let delta_frame_id =
                         r.0.read_bits::<u32>(delta_frame_id_length_minus_2 as usize + 2)? + 1;
 
-                    if id_len == 0 {
+                    if id_len == 0 || id_len >= 32 {
                         return Err(format!("Invalid id_len {}", id_len));
                     }
 
-                    let shifted_id_len = 1 << id_len;
+                    let shifted_id_len = 1u64 << id_len;
 
-                    expected_frame_id[i] =
-                        (self.current_frame_id + shifted_id_len - delta_frame_id) % shifted_id_len;
+                    expected_frame_id[i] = ((u64::from(self.current_frame_id) + shifted_id_len
+                        - u64::from(delta_frame_id).min(shifted_id_len))
+                        % shifted_id_len) as _;
 
                     let actual_frame_id = self.ref_info[fh.ref_frame_idx[i] as usize].ref_frame_id;
 

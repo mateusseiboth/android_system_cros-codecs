@@ -75,6 +75,9 @@ impl<'a> Reader<'a> {
     /// Implements ns(n): Unsigned encoded integer with maximum number of values
     /// n (i.e. output in range 0..n-1). See 4.10.7
     pub fn read_ns(&mut self, num_bits: usize) -> Result<u32, String> {
+        if num_bits == 0 {
+            return Err("ns(n) needs n > 0".into());
+        }
         let w = helpers::floor_log2(num_bits as u32) + 1;
         let m = (1 << w) - num_bits as u32;
         let v = self.0.read_bits::<u32>(
@@ -161,7 +164,7 @@ impl<'a> Reader<'a> {
         annexb_state.temporal_unit_consumed += consumed;
         annexb_state.frame_unit_consumed += consumed;
 
-        Ok(Some(obu_length.try_into().unwrap()))
+        Ok(Some(usize::try_from(obu_length).map_err(|e| e.to_string())?))
     }
 
     /// Implements 5.3.4.
@@ -185,6 +188,9 @@ impl<'a> Reader<'a> {
     }
 
     fn decode_subexp(&mut self, num_syms: i32) -> Result<u32, String> {
+        if num_syms <= 0 {
+            return Err("decode_subexp needs at least one symbol".into());
+        }
         let mut i = 0;
         let mut mk = 0;
         let k = 3;
@@ -210,14 +216,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Implements 5.9.27.
-    pub fn decode_unsigned_subexp_with_ref(&mut self, mx: i32, r: i32) -> Result<u32, String> {
-        let v = self.decode_subexp(mx)?;
+    /// Implements 5.9.27. The reference may lie outside 0..mx when the previous
+    /// frame used a different precision, so the maths is done in 64 bits.
+    pub fn decode_unsigned_subexp_with_ref(&mut self, mx: i32, r: i32) -> Result<i64, String> {
+        let v = i64::from(self.decode_subexp(mx)?);
+        let (mx, r) = (i64::from(mx), i64::from(r));
         if (r << 1) <= mx {
-            Ok(helpers::inverse_recenter(r, v.try_into().unwrap()).try_into().unwrap())
+            Ok(helpers::inverse_recenter(r, v))
         } else {
-            let res = mx - 1 - helpers::inverse_recenter(mx - 1 - r, v.try_into().unwrap());
-            Ok(res.try_into().unwrap())
+            Ok(mx - 1 - helpers::inverse_recenter(mx - 1 - r, v))
         }
     }
 
@@ -228,8 +235,10 @@ impl<'a> Reader<'a> {
         high: i32,
         r: i32,
     ) -> Result<i32, String> {
-        let x = self.decode_unsigned_subexp_with_ref(high - low, r - low)?;
-        Ok(i32::try_from(x).unwrap() + low)
+        let range = high.checked_sub(low).ok_or("subexp range overflows")?;
+        let r = r.checked_sub(low).ok_or("subexp reference overflows")?;
+        let x = self.decode_unsigned_subexp_with_ref(range, r)?;
+        i32::try_from(x + i64::from(low)).map_err(|e| e.to_string())
     }
 
     /// Implements 5.3.5 Byte alignment syntax
