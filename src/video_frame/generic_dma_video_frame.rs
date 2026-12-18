@@ -6,6 +6,8 @@
 use core::arch::x86_64::_mm_clflush;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::_mm_mfence;
+#[cfg(feature = "vaapi")]
+use std::any::Any;
 use std::cell::RefCell;
 use std::fs::File;
 use std::iter::zip;
@@ -40,8 +42,9 @@ use nix::unistd::dup;
 
 #[cfg(feature = "vaapi")]
 use libva::{
-    Display, ExternalBufferDescriptor, MemoryType, Surface, UsageHint, VADRMPRIMESurfaceDescriptor,
-    VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject,
+    Display, MemoryType, Surface, SurfaceMemoryDescriptor, UsageHint, VADRMPRIMESurfaceDescriptor,
+    VADRMPRIMESurfaceDescriptorLayer, VADRMPRIMESurfaceDescriptorObject, VASurfaceAttrib,
+    VASurfaceAttribExternalBuffers,
 };
 #[cfg(feature = "v4l2")]
 use v4l2r::bindings::v4l2_plane;
@@ -331,10 +334,23 @@ impl<'a> Drop for DmaMapping<'a> {
     }
 }
 
+/// How the frame's dmabuf is handed to a VA-API driver when it becomes a surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DmaImportMode {
+    /// `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`, a `VADRMPRIMESurfaceDescriptor`. Mesa and iHD.
+    #[default]
+    DrmPrime2,
+    /// `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME`, a `VASurfaceAttribExternalBuffers` with the dmabuf
+    /// as its only buffer. The only dmabuf import of i965 (Intel GPUs before Broadwell), which
+    /// takes the tiling from the buffer object and ignores the modifier.
+    DrmPrime,
+}
+
 #[derive(Debug)]
 pub struct GenericDmaVideoFrame {
     dma_handles: Vec<File>,
     layout: FrameLayout,
+    import_mode: DmaImportMode,
 }
 
 impl Clone for GenericDmaVideoFrame {
@@ -350,6 +366,7 @@ impl Clone for GenericDmaVideoFrame {
                 })
                 .collect(),
             layout: self.layout.clone(),
+            import_mode: self.import_mode,
         }
     }
 }
@@ -359,9 +376,19 @@ impl GenericDmaVideoFrame {
         dma_handles: Vec<File>,
         layout: FrameLayout,
     ) -> Result<GenericDmaVideoFrame, String> {
-        let ret = GenericDmaVideoFrame { dma_handles: dma_handles, layout: layout };
+        let ret = GenericDmaVideoFrame {
+            dma_handles: dma_handles,
+            layout: layout,
+            import_mode: DmaImportMode::default(),
+        };
         ret.validate_frame()?;
         Ok(ret)
+    }
+
+    /// Chooses how this frame is imported into VA-API (`DmaImportMode::DrmPrime2` by default).
+    pub fn with_import_mode(mut self, import_mode: DmaImportMode) -> Self {
+        self.import_mode = import_mode;
+        self
     }
 
     fn get_single_plane_size(&self, index: usize) -> usize {
@@ -401,11 +428,8 @@ impl GenericDmaVideoFrame {
 }
 
 #[cfg(feature = "vaapi")]
-impl ExternalBufferDescriptor for GenericDmaVideoFrame {
-    const MEMORY_TYPE: MemoryType = MemoryType::DrmPrime2;
-    type DescriptorAttribute = VADRMPRIMESurfaceDescriptor;
-
-    fn va_surface_attribute(&mut self) -> Self::DescriptorAttribute {
+impl GenericDmaVideoFrame {
+    fn prime_2_descriptor(&self) -> VADRMPRIMESurfaceDescriptor {
         let objects = self
             .dma_handles
             .iter()
@@ -458,6 +482,65 @@ impl ExternalBufferDescriptor for GenericDmaVideoFrame {
             objects: objects.try_into().unwrap(),
             num_layers: 1,
             layers: layers,
+        }
+    }
+
+    fn prime_descriptor(&self) -> Box<PrimeBuffers> {
+        let pad = |values: Vec<usize>| -> [u32; 4] {
+            values
+                .iter()
+                .map(|x| *x as u32)
+                .chain(std::iter::repeat(0))
+                .take(4)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap()
+        };
+        let mut prime = Box::new(PrimeBuffers {
+            descriptor: VASurfaceAttribExternalBuffers {
+                pixel_format: u32::from(self.layout.format.0),
+                width: self.layout.size.width,
+                height: self.layout.size.height,
+                data_size: self.dma_handles[0].metadata().unwrap().len() as u32,
+                num_planes: self.num_planes() as u32,
+                pitches: pad(self.get_plane_pitch()),
+                offsets: pad(self.get_plane_offset()),
+                buffers: std::ptr::null_mut(),
+                num_buffers: 1,
+                flags: 0,
+                private_data: std::ptr::null_mut(),
+            },
+            fds: [self.dma_handles[0].as_raw_fd() as libc::c_ulong],
+        });
+        // Points into the box, which stays where it is until vaCreateSurfaces has returned.
+        prime.descriptor.buffers = prime.fds.as_mut_ptr() as *mut _;
+        prime
+    }
+}
+
+/// What `VASurfaceAttribExternalBuffers.buffers` points to, kept with it.
+#[cfg(feature = "vaapi")]
+struct PrimeBuffers {
+    descriptor: VASurfaceAttribExternalBuffers,
+    fds: [libc::c_ulong; 1],
+}
+
+#[cfg(feature = "vaapi")]
+impl SurfaceMemoryDescriptor for GenericDmaVideoFrame {
+    fn add_attrs(&mut self, attrs: &mut Vec<VASurfaceAttrib>) -> Option<Box<dyn Any>> {
+        match self.import_mode {
+            DmaImportMode::DrmPrime2 => {
+                let mut desc = Box::new(self.prime_2_descriptor());
+                attrs.push(VASurfaceAttrib::new_memory_type(MemoryType::DrmPrime2));
+                attrs.push(VASurfaceAttrib::new_buffer_descriptor(desc.as_mut()));
+                Some(desc)
+            }
+            DmaImportMode::DrmPrime => {
+                let mut prime = self.prime_descriptor();
+                attrs.push(VASurfaceAttrib::new_memory_type(MemoryType::DrmPrime));
+                attrs.push(VASurfaceAttrib::new_buffer_descriptor(&mut prime.descriptor));
+                Some(prime)
+            }
         }
     }
 }
