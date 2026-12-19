@@ -284,6 +284,11 @@ impl<V: VideoFrame> VaapiBackend<V> {
         Ok(())
     }
 
+    /// Changes the visible area of the next pictures while keeping the current context.
+    pub(crate) fn change_display_resolution(&mut self, display_resolution: Resolution) {
+        self.stream_info.display_resolution = display_resolution;
+    }
+
     pub(crate) fn process_picture<Codec: StatelessCodec>(
         &mut self,
         picture: VaapiPicture<V>,

@@ -98,7 +98,12 @@ impl VaStreamInfo for &StreamInfo {
     }
 
     fn visible_rect(&self) -> Rect {
-        Rect::from(((0, 0), (self.render_width, self.render_height)))
+        // The render size is only a hint and may exceed the decoded area.
+        let coded_size = self.coded_size();
+        Rect::from((
+            (0, 0),
+            (self.render_width.min(coded_size.width), self.render_height.min(coded_size.height)),
+        ))
     }
 }
 
@@ -494,6 +499,13 @@ impl<V: VideoFrame> StatelessDecoderBackendPicture<Av1> for VaapiBackend<V> {
 impl<V: VideoFrame> StatelessAV1DecoderBackend for VaapiBackend<V> {
     fn change_stream_info(&mut self, stream_info: &StreamInfo) -> StatelessBackendResult<()> {
         self.new_sequence(stream_info)
+    }
+
+    fn change_render_size(&mut self, stream_info: &StreamInfo) -> StatelessBackendResult<()> {
+        // A new context would drop the reference state the driver keeps per context (radeonsi),
+        // and the next inter frames would decode against the wrong references.
+        self.change_display_resolution(Resolution::from(stream_info.visible_rect()));
+        Ok(())
     }
 
     fn new_picture(

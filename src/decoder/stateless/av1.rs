@@ -47,6 +47,13 @@ pub trait StatelessAV1DecoderBackend:
     /// information present in the stream, if any.
     fn change_stream_info(&mut self, stream_info: &StreamInfo) -> StatelessBackendResult<()>;
 
+    /// Called when a frame's render size differs from the current one within the same sequence.
+    /// Only the visible area of the next pictures changes: the decoding resources must be kept,
+    /// as the reference frames still point into them.
+    fn change_render_size(&mut self, _stream_info: &StreamInfo) -> StatelessBackendResult<()> {
+        Ok(())
+    }
+
     /// Called when the decoder determines that a new picture was found. The backend allocates all
     /// the resources it needs to process that picture.
     fn new_picture(
@@ -180,7 +187,20 @@ where
                 header: frame_header,
                 handle: ref_frame.clone(),
             });
-        } else if let Some(stream_info) = &self.codec.stream_info {
+        } else if let Some(stream_info) = self.codec.stream_info.as_mut() {
+            if stream_info.render_width != frame_header.render_width
+                || stream_info.render_height != frame_header.render_height
+            {
+                log::debug!(
+                    "render size changed to {}x{}",
+                    frame_header.render_width,
+                    frame_header.render_height
+                );
+                stream_info.render_width = frame_header.render_width;
+                stream_info.render_height = frame_header.render_height;
+                self.backend.change_render_size(stream_info)?;
+            }
+
             let mut backend_picture =
                 self.backend.new_picture(&frame_header, timestamp, alloc_cb)?;
 
@@ -417,17 +437,13 @@ where
                     /* there is nothing to drain, much like vp8 and vp9 */
                     self.codec.highest_spatial_layer = self.codec.parser.highest_operating_point();
 
-                    let stream_info = match &self.codec.parser.last_frame_header {
-                        Some(fh) => StreamInfo {
-                            seq_header: sequence.clone(),
-                            render_width: fh.render_width,
-                            render_height: fh.render_height,
-                        },
-                        None => StreamInfo {
-                            seq_header: sequence.clone(),
-                            render_width: sequence.max_frame_width_minus_1 as u32 + 1,
-                            render_height: sequence.max_frame_height_minus_1 as u32 + 1,
-                        },
+                    // The last frame header belongs to the previous sequence: its render size
+                    // would differ from the first frame of this one. That frame sets the real
+                    // render size without new decoding resources.
+                    let stream_info = StreamInfo {
+                        seq_header: sequence.clone(),
+                        render_width: sequence.max_frame_width_minus_1 as u32 + 1,
+                        render_height: sequence.max_frame_height_minus_1 as u32 + 1,
                     };
                     self.backend.change_stream_info(&stream_info)?;
                     self.await_format_change(stream_info);
@@ -446,19 +462,10 @@ where
                 self.decode_tile_group(tile_group)?;
             }
             ParsedObu::Frame(frame) => {
-                let stream_info =
-                    self.codec.stream_info.as_ref().ok_or(DecodeError::DecoderError(anyhow!(
+                if self.codec.stream_info.is_none() {
+                    return Err(DecodeError::DecoderError(anyhow!(
                         "broken stream: a picture is being decoded without a sequence header"
-                    )))?;
-                if stream_info.render_width != frame.header.render_width
-                    || stream_info.render_height != frame.header.render_height
-                {
-                    let new_stream_info = StreamInfo {
-                        seq_header: stream_info.seq_header.clone(),
-                        render_width: frame.header.render_width,
-                        render_height: frame.header.render_height,
-                    };
-                    self.backend.change_stream_info(&new_stream_info)?;
+                    )));
                 }
                 if self.codec.current_pic.is_some() {
                     /* submit this frame immediately, as we need to update the
