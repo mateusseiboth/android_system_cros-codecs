@@ -16,6 +16,7 @@ use log::debug;
 
 use crate::codec::vp9::parser::BitDepth;
 use crate::codec::vp9::parser::Frame;
+use crate::codec::vp9::parser::FrameType;
 use crate::codec::vp9::parser::Header;
 use crate::codec::vp9::parser::Parser;
 use crate::codec::vp9::parser::Profile;
@@ -278,8 +279,14 @@ where
                 }
                 self.backend.new_sequence(&frame.header)?;
                 self.await_format_change(frame.header.clone());
-            } else if matches!(self.decoding_state, DecodingState::Reset) {
-                // We can resume decoding since the decoding parameters have not changed.
+            } else if matches!(self.decoding_state, DecodingState::Reset)
+                && frames.iter().any(|f| {
+                    !f.header.show_existing_frame
+                        && matches!(f.header.frame_type, FrameType::KeyFrame)
+                })
+            {
+                // We can resume decoding since the decoding parameters have not changed. Only at
+                // a key frame: the flush has cleared the reference frames the others refer to.
                 self.decoding_state = DecodingState::Decoding;
             }
         }
