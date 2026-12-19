@@ -758,6 +758,17 @@ where
         Ok(())
     }
 
+    /// Handles the next picture as the first one of the bitstream, as after an end of bitstream
+    /// NAL unit. To be called once the DPB has been emptied by a flush or a format change: a CRA
+    /// picture then gets NoRaslOutputFlag = 1 (as with HandleCraAsBlaFlag), so its RASL pictures,
+    /// which refer to pictures that are gone, are dropped instead of decoded.
+    fn restart_bitstream(&mut self) {
+        self.codec.first_picture_in_bitstream = true;
+        self.codec.first_picture_after_eos = true;
+        self.codec.prev_tid_0_pic = None;
+        self.codec.last_independent_slice_header = None;
+    }
+
     fn clear_ref_lists(&mut self) {
         if let Some(pic) = self.codec.current_pic.as_mut() {
             pic.ref_pic_lists = Default::default();
@@ -994,6 +1005,7 @@ where
         if Self::negotiation_possible(sps, &self.codec.dpb, &self.codec.negotiation_info) {
             // Make sure all the frames we decoded so far are in the ready queue.
             self.drain()?;
+            self.restart_bitstream();
             let sps = match renegotiation_type {
                 RenegotiationType::CurrentSps => {
                     self.codec.parser.get_sps(self.codec.cur_sps_id).context("Invalid SPS")?
@@ -1198,6 +1210,7 @@ where
 
     fn flush(&mut self) -> Result<(), DecodeError> {
         self.drain()?;
+        self.restart_bitstream();
         self.decoding_state = DecodingState::Reset;
 
         Ok(())

@@ -55,7 +55,9 @@ impl PictureData {
         let nalu_type = slice.nalu.header.type_;
 
         // We assume HandleCraAsBlafFLag == 0, as it is only set through
-        // external means, which we do not provide.
+        // external means, which we do not provide. The decoder sets
+        // `first_picture_in_bitstream` again after a flush instead, which
+        // gives the next CRA the same NoRaslOutputFlag.
 
         let mut pic_order_cnt_msb = 0;
         let slice_pic_order_cnt_lsb: i32 = hdr.pic_order_cnt_lsb.into();
