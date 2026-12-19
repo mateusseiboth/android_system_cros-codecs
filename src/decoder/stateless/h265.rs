@@ -1165,16 +1165,19 @@ where
             if matches!(self.decoding_state, DecodingState::AwaitingStreamInfo) {
                 // If more SPS come along we will renegotiate in begin_picture().
                 self.renegotiate_if_needed(RenegotiationType::NewSps(&sps))?;
-            } else if matches!(self.decoding_state, DecodingState::Reset) {
-                // We can resume decoding since the decoding parameters have not changed.
-                self.decoding_state = DecodingState::Decoding;
             }
+            // An SPS does not end the Reset state: clients send the parameter sets again after a
+            // flush, and the slices that follow them may refer to pictures the flush has dropped.
+            // Decoding resumes at the next IRAP picture, as below.
         } else if matches!(self.decoding_state, DecodingState::Reset) {
             let mut cursor = Cursor::new(bitstream);
 
             while let Ok(nalu) = Nalu::next(&mut cursor) {
-                // In the Reset state we can resume decoding from any key frame.
-                if nalu.header.type_.is_idr() {
+                // In the Reset state we can resume decoding from any IRAP picture (IDR, CRA or
+                // BLA). The RASL pictures of a CRA are then dropped in begin_picture(), since
+                // the CRA is handled as the first picture of the bitstream.
+                let type_ = nalu.header.type_;
+                if type_.is_idr() || type_.is_cra() || type_.is_bla() {
                     self.decoding_state = DecodingState::Decoding;
                     break;
                 }

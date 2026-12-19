@@ -1283,10 +1283,10 @@ where
             if matches!(self.decoding_state, DecodingState::AwaitingStreamInfo) {
                 // If more SPS come along we will renegotiate in begin_picture().
                 self.renegotiate_if_needed(&sps)?;
-            } else if matches!(self.decoding_state, DecodingState::Reset) {
-                // We can resume decoding since the decoding parameters have not changed.
-                self.decoding_state = DecodingState::Decoding;
             }
+            // An SPS does not end the Reset state: clients send the parameter sets again after a
+            // flush, and the slices that follow them may refer to pictures the flush has dropped.
+            // Decoding resumes at the next IDR picture, as below.
         } else if matches!(self.decoding_state, DecodingState::Reset) {
             let mut cursor = Cursor::new(bitstream);
 
