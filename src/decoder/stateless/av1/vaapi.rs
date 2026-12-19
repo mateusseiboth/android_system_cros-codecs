@@ -111,12 +111,17 @@ impl From<&FrameHeaderObu> for libva::AV1FilmGrain {
     fn from(hdr: &FrameHeaderObu) -> Self {
         let fg = &hdr.film_grain_params;
 
+        // With apply_grain the driver writes the grain into current_display_picture, a second
+        // output surface this backend does not allocate. Mesa then takes VA_INVALID_SURFACE as
+        // the output and fails the frame, and playback drops frames until the next key frame.
+        // Without it the frame decodes into the reference surface as usual: the picture is
+        // correct, only without the synthetic grain.
         if fg.apply_grain {
-            log::warn!("Film grain is not officially supported yet.")
+            log::debug!("Film grain synthesis is not supported, decoding without grain");
         }
 
         let film_grain_fields = libva::AV1FilmGrainFields::new(
-            u32::from(fg.apply_grain),
+            0, /* apply_grain */
             u32::from(fg.chroma_scaling_from_luma),
             u32::from(fg.grain_scaling_minus_8),
             fg.ar_coeff_lag,
@@ -419,7 +424,7 @@ fn build_pic_param<V: VideoFrame>(
             .context("Invalid matrix_coefficients")?,
         &seq_info_fields,
         current_frame,
-        libva::VA_INVALID_SURFACE, /* film grain is unsupported for now */
+        libva::VA_INVALID_SURFACE, /* film grain is not applied, see AV1FilmGrain */
         vec![],                    /* anchor_frames_list */
         u16::try_from(hdr.upscaled_width - 1).context("Invalid frame width")?,
         u16::try_from(hdr.frame_height - 1).context("Invalid frame height")?,
