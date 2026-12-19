@@ -3936,6 +3936,13 @@ impl Parser {
         }
     }
 
+    /// Forgets the frame being parsed, so that the next frame header is parsed from the stream
+    /// and not copied from a frame of before a flush.
+    pub fn reset_frame_header(&mut self) {
+        self.seen_frame_header = false;
+        self.last_frame_header = None;
+    }
+
     /// Implements 7.20. This function should be called right after decoding a
     /// frame.
     pub fn ref_frame_update(&mut self, fh: &FrameHeaderObu) -> Result<(), String> {

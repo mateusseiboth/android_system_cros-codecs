@@ -500,6 +500,10 @@ where
     fn flush(&mut self) -> Result<(), super::DecodeError> {
         // Note: all the submitted frames are already in the ready queue.
         self.codec.reference_frames = Default::default();
+        // A frame cut by the flush must not be submitted with the first frame after it, nor
+        // lend its header to that frame.
+        self.codec.current_pic = None;
+        self.codec.parser.reset_frame_header();
         self.decoding_state = DecodingState::Reset;
 
         Ok(())
