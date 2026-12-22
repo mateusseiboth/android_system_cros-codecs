@@ -84,6 +84,22 @@ pub(crate) trait VaStreamInfo {
     fn visible_rect(&self) -> Rect;
 }
 
+/// Logs the macroblocks the driver says it could not decode in a finished picture, once, when it says
+/// so: a picture can come out of vaSyncSurface without an error and still be broken (#472, AV1 on
+/// Intel Gen12). A driver without vaQuerySurfaceError, or with nothing to report, logs nothing.
+fn log_decode_errors<M: SurfaceMemoryDescriptor>(picture: &Picture<PictureSync, Surface<M>>) {
+    let Ok(errors) = picture.surface().query_error() else { return };
+    let Some(first) = errors.first() else { return };
+    let blocks: u32 = errors.iter().map(|e| e.num_mb).sum();
+    log::warn!(
+        "picture {}: the driver reports {} damaged block(s) in {} range(s), first {:?}",
+        picture.timestamp(),
+        blocks,
+        errors.len(),
+        first
+    );
+}
+
 /// Rendering state of a VA picture.
 enum PictureState<M: SurfaceMemoryDescriptor> {
     Ready(Picture<PictureSync, Surface<M>>),
@@ -100,7 +116,10 @@ impl<M: SurfaceMemoryDescriptor> PictureState<M> {
         (*self, res) = match std::mem::replace(self, PictureState::Invalid) {
             state @ PictureState::Ready(_) => (state, Ok(())),
             PictureState::Pending(picture) => match picture.sync() {
-                Ok(picture) => (PictureState::Ready(picture), Ok(())),
+                Ok(picture) => {
+                    log_decode_errors(&picture);
+                    (PictureState::Ready(picture), Ok(()))
+                }
                 Err((e, picture)) => (PictureState::Pending(picture), Err(e)),
             },
             PictureState::Invalid => unreachable!(),
