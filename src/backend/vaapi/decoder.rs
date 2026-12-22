@@ -88,7 +88,7 @@ pub(crate) trait VaStreamInfo {
 /// so: a picture can come out of vaSyncSurface without an error and still be broken (#472, AV1 on
 /// Intel Gen12). A driver without vaQuerySurfaceError, or with nothing to report, logs nothing.
 fn log_decode_errors<M: SurfaceMemoryDescriptor>(picture: &Picture<PictureSync, Surface<M>>) {
-    let Ok(errors) = picture.surface().query_error() else { return };
+    let Ok(errors) = picture.surface::<M>().query_error() else { return };
     let Some(first) = errors.first() else { return };
     let blocks: u32 = errors.iter().map(|e| e.num_mb).sum();
     log::warn!(
