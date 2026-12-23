@@ -101,6 +101,19 @@ pub trait DecodedHandle {
 
     /// Wait until this handle has been completely rendered.
     fn sync(&self) -> anyhow::Result<()>;
+
+    /// The backend's name for the memory the picture was decoded into (the VASurfaceID with
+    /// VA-API), for tools that check a decoder. None when the backend has none.
+    fn native_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// The visible picture as the backend reads it back, for tools that check what the hardware
+    /// wrote: rows without padding, the luma plane then the interleaved chroma plane, in the
+    /// format of the frame (NV12 or P010). The handle must be synced.
+    fn read_back(&self) -> anyhow::Result<Vec<u8>> {
+        Err(anyhow::anyhow!("the backend does not read pictures back"))
+    }
 }
 
 /// Implementation for any boxed [`DecodedHandle`], including trait objects.
@@ -132,6 +145,14 @@ where
 
     fn sync(&self) -> anyhow::Result<()> {
         self.as_ref().sync()
+    }
+
+    fn native_id(&self) -> Option<u32> {
+        self.as_ref().native_id()
+    }
+
+    fn read_back(&self) -> anyhow::Result<Vec<u8>> {
+        self.as_ref().read_back()
     }
 }
 

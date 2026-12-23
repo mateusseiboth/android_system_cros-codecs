@@ -67,6 +67,14 @@ impl<V: VideoFrame> DecodedHandleTrait for DecodedHandle<V> {
 
         Ok(())
     }
+
+    fn native_id(&self) -> Option<u32> {
+        Some(self.borrow().surface().id())
+    }
+
+    fn read_back(&self) -> anyhow::Result<Vec<u8>> {
+        self.borrow().read_back()
+    }
 }
 
 /// A trait for providing the basic information needed to setup libva for decoding.
@@ -207,6 +215,45 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
     /// Returns the timestamp of this handle.
     fn timestamp(&self) -> u64 {
         self.state.timestamp()
+    }
+
+    /// The visible picture copied out of the surface with vaGetImage, or mapped with vaDeriveImage
+    /// when the driver does not copy it, as rows without padding: luma, then interleaved chroma.
+    fn read_back(&self) -> anyhow::Result<Vec<u8>> {
+        let surface = self.surface();
+        let fourcc = u32::from(self.backing_frame.fourcc());
+        let sample_bytes = match fourcc {
+            libva::VA_FOURCC_P010 => 2,
+            _ => 1,
+        };
+        let format = libva::VAImageFormat {
+            fourcc,
+            byte_order: libva::VA_LSB_FIRST,
+            bits_per_pixel: 12 * sample_bytes as u32,
+            ..Default::default()
+        };
+        let visible = (self.display_resolution.width, self.display_resolution.height);
+        let image = libva::Image::create_from(surface, format, surface.size(), visible)
+            .or_else(|_| libva::Image::derive_from(surface, visible))
+            .context("neither vaGetImage nor vaDeriveImage reads the surface")?;
+        let (offsets, pitches) = (image.image().offsets, image.image().pitches);
+        let data: &[u8] = image.as_ref();
+        let (width, height) = (visible.0 as usize, visible.1 as usize);
+        let planes = [
+            (height, width * sample_bytes),
+            (height.div_ceil(2), width.div_ceil(2) * 2 * sample_bytes),
+        ];
+        let mut picture = Vec::new();
+        for (plane, (rows, row_bytes)) in planes.into_iter().enumerate() {
+            for row in 0..rows {
+                let start = offsets[plane] as usize + row * pitches[plane] as usize;
+                let line = data
+                    .get(start..start + row_bytes)
+                    .ok_or_else(|| anyhow!("the driver's image is smaller than the picture"))?;
+                picture.extend_from_slice(line);
+            }
+        }
+        Ok(picture)
     }
 }
 
