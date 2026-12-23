@@ -24,7 +24,6 @@ use crate::codec::vp9::parser::NUM_REF_FRAMES;
 use crate::decoder::stateless::vp9::Segmentation;
 use crate::decoder::stateless::vp9::StatelessVp9DecoderBackend;
 use crate::decoder::stateless::vp9::Vp9;
-use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::NewStatelessDecoderError;
 use crate::decoder::stateless::StatelessBackendResult;
@@ -244,13 +243,7 @@ impl<V: VideoFrame> StatelessVp9DecoderBackend for VaapiBackend<V> {
             <<Self as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> NewPictureResult<Self::Picture> {
-        let context = &self.context;
-
-        VaapiPicture::new(
-            timestamp,
-            Rc::clone(context),
-            alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        )
+        self.new_va_picture(timestamp, alloc_cb)
     }
 
     fn submit_picture(

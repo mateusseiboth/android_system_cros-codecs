@@ -28,7 +28,6 @@ use crate::decoder::stateless::h265::RefPicListEntry;
 use crate::decoder::stateless::h265::RefPicSet;
 use crate::decoder::stateless::h265::StatelessH265DecoderBackend;
 use crate::decoder::stateless::h265::H265;
-use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::NewStatelessDecoderError;
 use crate::decoder::stateless::StatelessBackendResult;
@@ -621,11 +620,7 @@ impl<V: VideoFrame> StatelessH265DecoderBackend for VaapiBackend<V> {
         >,
     ) -> NewPictureResult<Self::Picture> {
         Ok(VaapiH265Picture {
-            picture: VaapiPicture::new(
-                timestamp,
-                Rc::clone(&self.context),
-                alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-            )?,
+            picture: self.new_va_picture(timestamp, alloc_cb)?,
             last_slice: Default::default(),
             va_references: Default::default(),
         })

@@ -13,6 +13,8 @@ use std::fs::File;
 use std::iter::zip;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+#[cfg(feature = "vaapi")]
+use std::os::unix::fs::MetadataExt;
 use std::ptr::NonNull;
 #[cfg(feature = "vaapi")]
 use std::rc::Rc;
@@ -21,6 +23,8 @@ use std::sync::atomic::{fence, Ordering};
 #[cfg(feature = "v4l2")]
 use std::sync::Arc;
 
+#[cfg(feature = "vaapi")]
+use crate::video_frame::SurfaceKey;
 use crate::video_frame::{ReadMapping, VideoFrame, WriteMapping};
 #[cfg(feature = "vaapi")]
 use crate::DecodedFormat;
@@ -628,5 +632,15 @@ impl VideoFrame for GenericDmaVideoFrame {
             .map_err(|_| "Error importing GenericDmaVideoFrame to VA-API".to_string())?;
 
         Ok(ret.pop().unwrap())
+    }
+
+    #[cfg(feature = "vaapi")]
+    fn surface_key(&self) -> Option<SurfaceKey> {
+        let buffers = self
+            .dma_handles
+            .iter()
+            .map(|file| file.metadata().ok().map(|stat| (stat.dev(), stat.ino())))
+            .collect::<Option<Vec<_>>>()?;
+        Some(SurfaceKey::new(buffers, self.layout.clone()))
     }
 }

@@ -29,7 +29,6 @@ use crate::codec::h264::picture::PictureData;
 use crate::codec::h264::picture::Reference;
 use crate::decoder::stateless::h264::StatelessH264DecoderBackend;
 use crate::decoder::stateless::h264::H264;
-use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::NewStatelessDecoderError;
 use crate::decoder::stateless::StatelessBackendResult;
@@ -526,11 +525,7 @@ impl<V: VideoFrame> StatelessH264DecoderBackend for VaapiBackend<V> {
             <<Self as StatelessDecoderBackend>::Handle as DecodedHandle>::Frame,
         >,
     ) -> NewPictureResult<Self::Picture> {
-        VaapiPicture::new(
-            timestamp,
-            Rc::clone(&self.context),
-            alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        )
+        self.new_va_picture(timestamp, alloc_cb)
     }
 
     fn new_field_picture(

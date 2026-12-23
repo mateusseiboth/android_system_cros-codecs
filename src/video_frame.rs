@@ -13,6 +13,8 @@ use crate::utils::align_up;
 use crate::DecodedFormat;
 use crate::EncodedFormat;
 use crate::Fourcc;
+#[cfg(feature = "vaapi")]
+use crate::FrameLayout;
 use crate::Resolution;
 
 pub mod frame_pool;
@@ -64,6 +66,23 @@ impl<A> Equivalent<A> for A {
     }
     fn into_ref(self: &Self) -> &A {
         self
+    }
+}
+
+/// Names the memory of a frame and how its planes lie in it (see [`VideoFrame::surface_key`]).
+#[cfg(feature = "vaapi")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceKey {
+    /// `(st_dev, st_ino)` of each buffer: what tells a dmabuf apart from every other one while it
+    /// is open.
+    buffers: Vec<(u64, u64)>,
+    layout: FrameLayout,
+}
+
+#[cfg(feature = "vaapi")]
+impl SurfaceKey {
+    pub fn new(buffers: Vec<(u64, u64)>, layout: FrameLayout) -> Self {
+        Self { buffers, layout }
     }
 }
 
@@ -285,6 +304,14 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
 
     #[cfg(feature = "vaapi")]
     fn to_native_handle(&self, display: &Rc<Display>) -> Result<Self::NativeHandle, String>;
+
+    /// The same key for two frames means the same memory, laid out the same way. The VA-API
+    /// decoder then makes the frame's surface once and keeps it for the stream, instead of making
+    /// one for every picture. None (the default) gives the frame a new surface for every picture.
+    #[cfg(feature = "vaapi")]
+    fn surface_key(&self) -> Option<SurfaceKey> {
+        None
+    }
 }
 
 // Rust has restrictions about implementing foreign types, so this is a stupid workaround to get

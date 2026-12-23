@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use libva::{
     SurfaceMemoryDescriptor, VaError,
 };
 
+use crate::decoder::stateless::NewPictureError;
 use crate::decoder::stateless::NewPictureResult;
 use crate::decoder::stateless::StatelessBackendResult;
 use crate::decoder::stateless::StatelessCodec;
@@ -21,6 +23,7 @@ use crate::decoder::stateless::StatelessDecoderBackend;
 use crate::decoder::stateless::StatelessDecoderBackendPicture;
 use crate::decoder::DecodedHandle as DecodedHandleTrait;
 use crate::decoder::StreamInfo;
+use crate::video_frame::SurfaceKey;
 use crate::video_frame::VideoFrame;
 use crate::DecodedFormat;
 use crate::Rect;
@@ -95,7 +98,7 @@ pub(crate) trait VaStreamInfo {
 /// Logs the macroblocks the driver says it could not decode in a finished picture, once, when it says
 /// so: a picture can come out of vaSyncSurface without an error and still be broken (#472, AV1 on
 /// Intel Gen12). A driver without vaQuerySurfaceError, or with nothing to report, logs nothing.
-fn log_decode_errors<M: SurfaceMemoryDescriptor>(picture: &Picture<PictureSync, Surface<M>>) {
+fn log_decode_errors<M: SurfaceMemoryDescriptor>(picture: &Picture<PictureSync, SharedSurface<M>>) {
     let Ok(errors) = picture.surface::<M>().query_error() else { return };
     let Some(first) = errors.first() else { return };
     let blocks: u32 = errors.iter().map(|e| e.num_mb).sum();
@@ -108,10 +111,162 @@ fn log_decode_errors<M: SurfaceMemoryDescriptor>(picture: &Picture<PictureSync, 
     );
 }
 
+/// A surface the decoder made, destroyed only once the hardware is done with it: a decode that
+/// still writes it, or reads it as a reference, must not lose it under its feet.
+struct DecoderSurface<M: SurfaceMemoryDescriptor>(Surface<M>);
+
+impl<M: SurfaceMemoryDescriptor> Drop for DecoderSurface<M> {
+    fn drop(&mut self) {
+        // vaDestroySurfaces follows, in the drop of the surface.
+        if let Err(e) = self.0.sync() {
+            log::debug!("surface {} destroyed after a failed sync: {e}", self.0.id());
+        }
+    }
+}
+
+/// A VA surface shared by the pictures decoded into one frame memory and by the decoder's
+/// [`SurfaceCache`].
+struct SharedSurface<M: SurfaceMemoryDescriptor>(Rc<DecoderSurface<M>>);
+
+impl<M: SurfaceMemoryDescriptor> SharedSurface<M> {
+    /// A driver may refuse the frame's layout: an error of this stream, not a reason to panic.
+    fn import<V: VideoFrame<MemDescriptor = M>>(
+        frame: &V,
+        display: &Rc<Display>,
+    ) -> anyhow::Result<Self> {
+        let surface = frame
+            .to_native_handle(display)
+            .map_err(|e| anyhow!("Failed to export video frame to vaapi picture: {e}"))?
+            .into();
+        Ok(Self(Rc::new(DecoderSurface(surface))))
+    }
+
+    /// No picture holds the surface: only the cache does.
+    fn is_unused(&self) -> bool {
+        Rc::strong_count(&self.0) == 1
+    }
+
+    fn surface(&self) -> &Surface<M> {
+        &self.0 .0
+    }
+}
+
+impl<M: SurfaceMemoryDescriptor> Clone for SharedSurface<M> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<M: SurfaceMemoryDescriptor> std::borrow::Borrow<Surface<M>> for SharedSurface<M> {
+    fn borrow(&self) -> &Surface<M> {
+        self.surface()
+    }
+}
+
+/// A surface the caller has not given a frame for in this many pictures, and that no picture holds,
+/// is taken as gone from its pool and destroyed. A frame that comes back later gets a new one.
+const STALE_AFTER_PICTURES: u64 = 64;
+
+struct CachedSurface<M: SurfaceMemoryDescriptor> {
+    surface: SharedSurface<M>,
+    /// The number of the last picture decoded into it.
+    last_picture: u64,
+}
+
+/// One VA surface per frame memory, made the first time a frame of that memory comes and kept for
+/// the stream, as Chromium's VA-API decoder and ffmpeg keep a fixed set of surfaces: a picture
+/// shown again (AV1's show_existing_frame, VP9's show_existing_frame) and the next picture decoded
+/// into the same buffer see the same VASurfaceID.
+///
+/// A new surface for every picture, destroyed as soon as the frame left the references, kept the
+/// driver recycling its render target table: iHD tracks the state of each reference (AV1 motion
+/// vectors, segment ids) by the slot of its surface in that table, and a slot let go by a destroyed
+/// surface went to the next new one while decodes in flight could still mean the old one. On Intel
+/// Gen12 hidden frames shown later then came out as older pictures (#472).
+///
+/// Frames without a [`SurfaceKey`] still get a new surface per picture.
+struct SurfaceCache<M: SurfaceMemoryDescriptor> {
+    surfaces: HashMap<SurfaceKey, CachedSurface<M>>,
+    /// Pictures decoded since the decoder started.
+    pictures: u64,
+}
+
+impl<M: SurfaceMemoryDescriptor> Default for SurfaceCache<M> {
+    fn default() -> Self {
+        Self { surfaces: HashMap::new(), pictures: 0 }
+    }
+}
+
+impl<M: SurfaceMemoryDescriptor> SurfaceCache<M> {
+    /// The surface of the next picture, decoded into `frame`.
+    fn get<V: VideoFrame<MemDescriptor = M>>(
+        &mut self,
+        frame: &V,
+        display: &Rc<Display>,
+    ) -> anyhow::Result<SharedSurface<M>> {
+        self.pictures += 1;
+        let Some(key) = frame.surface_key() else { return SharedSurface::import(frame, display) };
+        if let Some(cached) = self.surfaces.get_mut(&key) {
+            if !cached.surface.is_unused() {
+                // The caller gave a frame whose memory a reference or a picture waiting to be
+                // shown still holds: the new picture overwrites it.
+                log::error!(
+                    "surface {} is given for a new picture while in use",
+                    cached.surface.surface().id()
+                );
+            }
+            cached.last_picture = self.pictures;
+            return Ok(cached.surface.clone());
+        }
+        let surface = SharedSurface::import(frame, display)?;
+        self.forget_stale();
+        let cached = CachedSurface { surface: surface.clone(), last_picture: self.pictures };
+        self.surfaces.insert(key, cached);
+        Ok(surface)
+    }
+
+    /// Waits for every decode into the cached surfaces, and so for every read of a reference.
+    fn sync_all(&self) {
+        for cached in self.surfaces.values() {
+            if let Err(e) = cached.surface.surface().sync() {
+                log::debug!("surface {} failed to sync: {e}", cached.surface.surface().id());
+            }
+        }
+    }
+
+    /// Destroys the surfaces of frames the caller stopped giving. A decode may still read one as a
+    /// reference, so every decode is waited for first; this happens only when the caller brings
+    /// new memory while some went unused for long.
+    fn forget_stale(&mut self) {
+        let pictures = self.pictures;
+        let is_stale = |cached: &CachedSurface<M>| {
+            pictures - cached.last_picture > STALE_AFTER_PICTURES && cached.surface.is_unused()
+        };
+        if !self.surfaces.values().any(is_stale) {
+            return;
+        }
+        self.sync_all();
+        self.surfaces.retain(|_, cached| !is_stale(cached));
+    }
+
+    /// Lets go of every surface once the hardware is done with all of them. Pictures that still
+    /// hold one keep it until they go.
+    fn clear(&mut self) {
+        self.sync_all();
+        self.surfaces.clear();
+    }
+}
+
+impl<M: SurfaceMemoryDescriptor> Drop for SurfaceCache<M> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Rendering state of a VA picture.
 enum PictureState<M: SurfaceMemoryDescriptor> {
-    Ready(Picture<PictureSync, Surface<M>>),
-    Pending(Picture<PictureEnd, Surface<M>>),
+    Ready(Picture<PictureSync, SharedSurface<M>>),
+    Pending(Picture<PictureEnd, SharedSurface<M>>),
     // Only set in sync when we take ownership of the VA picture.
     Invalid,
 }
@@ -163,7 +318,7 @@ impl<M: SurfaceMemoryDescriptor> PictureState<M> {
         }
     }
 
-    fn new_from_same_surface(&self, timestamp: u64) -> Picture<PictureNew, Surface<M>> {
+    fn new_from_same_surface(&self, timestamp: u64) -> Picture<PictureNew, SharedSurface<M>> {
         match &self {
             PictureState::Ready(picture) => Picture::new_from_same_surface(timestamp, picture),
             PictureState::Pending(picture) => Picture::new_from_same_surface(timestamp, picture),
@@ -259,6 +414,8 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
 
 pub struct VaapiBackend<V: VideoFrame> {
     pub display: Rc<Display>,
+    /// Before `context`: the surfaces go first.
+    surfaces: SurfaceCache<<V as VideoFrame>::MemDescriptor>,
     pub context: Rc<Context>,
     stream_info: StreamInfo,
     // TODO: We should try to support context reuse
@@ -297,6 +454,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
             .expect("Could not create initial VAContext!");
         Self {
             display: display,
+            surfaces: Default::default(),
             context: context,
             _supports_context_reuse: supports_context_reuse,
             stream_info: init_stream_info,
@@ -322,6 +480,9 @@ impl<V: VideoFrame> VaapiBackend<V> {
             libva::VA_RT_FORMAT_YUV420_10 => DecodedFormat::P010,
             _ => DecodedFormat::NV12,
         };
+
+        // The frames of the new stream are new memory: the cache would only keep the old ones.
+        self.surfaces.clear();
 
         // TODO: Handle context re-use
         let config = self
@@ -350,6 +511,17 @@ impl<V: VideoFrame> VaapiBackend<V> {
         Ok(())
     }
 
+    /// A picture to decode into the next frame `alloc_cb` gives, on that frame's surface.
+    pub(crate) fn new_va_picture(
+        &mut self,
+        timestamp: u64,
+        alloc_cb: &mut dyn FnMut() -> Option<V>,
+    ) -> NewPictureResult<VaapiPicture<V>> {
+        let frame = alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?;
+        let surface = self.surfaces.get(&frame, &self.display)?;
+        Ok(VaapiPicture::new(timestamp, Rc::clone(&self.context), surface, frame))
+    }
+
     /// Changes the visible area of the next pictures while keeping the current context.
     pub(crate) fn change_display_resolution(&mut self, display_resolution: Resolution) {
         self.stream_info.display_resolution = display_resolution;
@@ -372,22 +544,21 @@ impl<V: VideoFrame> VaapiBackend<V> {
 
 /// Shortcut for pictures used for the VAAPI backend.
 pub struct VaapiPicture<V: VideoFrame> {
-    picture: Picture<PictureNew, Surface<V::MemDescriptor>>,
+    picture: Picture<PictureNew, SharedSurface<V::MemDescriptor>>,
     backing_frame: Arc<V>,
 }
 
 impl<V: VideoFrame> VaapiPicture<V> {
-    // A driver may refuse the frame's layout: an error of this stream, not a reason to panic.
-    pub fn new(timestamp: u64, context: Rc<Context>, backing_frame: V) -> NewPictureResult<Self> {
-        let display = context.display();
-        let surface = backing_frame
-            .to_native_handle(display)
-            .map_err(|e| anyhow!("Failed to export video frame to vaapi picture: {e}"))?
-            .into();
-        Ok(Self {
+    fn new(
+        timestamp: u64,
+        context: Rc<Context>,
+        surface: SharedSurface<V::MemDescriptor>,
+        backing_frame: V,
+    ) -> Self {
+        Self {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),
-        })
+        }
     }
 
     pub fn surface(&self) -> &Surface<V::MemDescriptor> {
