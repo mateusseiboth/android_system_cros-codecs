@@ -97,7 +97,9 @@ pub(crate) trait VaStreamInfo {
 
 /// Logs the macroblocks the driver says it could not decode in a finished picture, once, when it says
 /// so: a picture can come out of vaSyncSurface without an error and still be broken (#472, AV1 on
-/// Intel Gen12). A driver without vaQuerySurfaceError, or with nothing to report, logs nothing.
+/// Intel Gen12). A driver that answers VA_STATUS_ERROR_UNIMPLEMENTED (Mesa, our i965), or has
+/// nothing to report, logs nothing. The driver must set the vtable entry: libva calls it without a
+/// NULL check, and i965 crashed here until it answered the call (#439).
 fn log_decode_errors<M: SurfaceMemoryDescriptor>(picture: &Picture<PictureSync, SharedSurface<M>>) {
     let Ok(errors) = picture.surface::<M>().query_error() else { return };
     let Some(first) = errors.first() else { return };
