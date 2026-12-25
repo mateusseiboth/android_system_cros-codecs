@@ -49,15 +49,15 @@ impl VaStreamInfo for &Rc<Sps> {
             .with_context(|| format!("Invalid profile_idc {:?}", profile_idc))?;
 
         match profile {
-            Profile::Baseline => {
-                if self.constraint_set0_flag {
-                    Ok(libva::VAProfile::VAProfileH264ConstrainedBaseline)
-                } else {
-                    Err(anyhow!(
-                        "Unsupported stream: profile_idc=66, but constraint_set0_flag is unset"
-                    ))
-                }
-            }
+            // Every Baseline stream is decoded as Constrained Baseline, as Chrome's VA-API decoder
+            // does. VA-API has no plain Baseline profile, and the one Baseline tool a picture can
+            // depend on that Constrained Baseline lacks, slice groups (FMO), is refused by the
+            // parser (num_slice_groups_minus1). The constraint flags do not tell more: Constrained
+            // Baseline is constraint_set1_flag, which streams set alone (our own encoder writes
+            // 0x40), and many encoders set no flag at all on streams that are Constrained Baseline
+            // in practice (avc1.42001F, #565). Asking for constraint_set0_flag refused both, and
+            // the decoder closed on them.
+            Profile::Baseline => Ok(libva::VAProfile::VAProfileH264ConstrainedBaseline),
             Profile::Main => Ok(libva::VAProfile::VAProfileH264Main),
             Profile::Extended => {
                 if self.constraint_set1_flag {
