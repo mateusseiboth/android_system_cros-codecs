@@ -187,6 +187,11 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// Implements 5.9.26. Both ways out add mk, the start of the range the value was coded in:
+    /// a global motion parameter that moves far from the previous frame's (a fast pan) ends in
+    /// subexp_final_bits after several subexp_more_bits, and without mk it came out thousands
+    /// of steps short. The bits read stay the same, so only the warp was wrong, and every block
+    /// predicted through it broke until the next key frame, on every driver (#472, #550).
     fn decode_subexp(&mut self, num_syms: i32) -> Result<u32, String> {
         if num_syms <= 0 {
             return Err("decode_subexp needs at least one symbol".into());
@@ -201,7 +206,7 @@ impl<'a> Reader<'a> {
             if num_syms <= mk + 3 * a {
                 let num_bits = num_syms - mk;
                 let subexp_final_bits = self.read_ns(num_bits as usize)?;
-                return Ok(subexp_final_bits);
+                return Ok(subexp_final_bits + mk as u32);
             } else {
                 let subexp_more_bits = self.0.read_bit()?;
                 if subexp_more_bits {
