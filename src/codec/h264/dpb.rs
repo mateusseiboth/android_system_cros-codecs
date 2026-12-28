@@ -487,6 +487,15 @@ impl<T: Clone> Dpb<T> {
 
     /// Bumps the DPB if needed. DPB bumping is described on C.4.5.3.
     pub fn bump_as_needed(&mut self, current_pic: &PictureData) -> Vec<Option<T>> {
+        // C.4.4: before the current picture goes in, the pictures that are neither needed for
+        // output nor used for reference leave the DPB. The marking of the current picture may
+        // just have made some unused (MMCO 1 to 4 and 6 do not remove them), and an already
+        // output reference picture unmarked that way would otherwise hold its slot: with
+        // nothing left to bump, storing the current picture fails with "DPB is full". This
+        // happens with real-time streams whose DPB is as large as their reference frames (the
+        // max_dec_frame_buffering WebRTC writes) and that use adaptive reference marking.
+        self.remove_unused();
+
         let mut pics = vec![];
         while self.needs_bumping(current_pic) && self.len() >= self.max_num_reorder_frames {
             match self.bump() {
